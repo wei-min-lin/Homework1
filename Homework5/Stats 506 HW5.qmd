@@ -1,0 +1,496 @@
+---
+title: "STATS 506 Homework 5"
+author: "Wei Min Lin"
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+    toc: true
+execute:
+  echo: true
+  message: false
+---
+
+GitHub: https://github.com/wei-min-lin/Homework1/tree/main/Homework5
+
+## Problem 1
+
+```{r}
+library(methods)
+
+#' Check whether x is a finite numeric scalar.
+#' @param x Object to check.
+#' @return Logical value.
+scalar <- function(x) {
+  is.numeric(x) && !is.complex(x) &&
+    length(x) == 1 && is.finite(x)
+}
+
+#' Validate a Wald interval.
+#' @param object A waldCI object.
+#' @return TRUE or an error message.
+validate_ci <- function(object) {
+  if (!scalar(object@lower) || !scalar(object@upper) ||
+      !scalar(object@confidence)) {
+    return("Bounds and level must be finite numeric scalars.")
+  }
+  if (object@lower > object@upper) {
+    return("Lower bound exceeds upper bound.")
+  }
+  if (object@confidence <= 0 || object@confidence >= 1) {
+    return("Level must be in (0, 1).")
+  }
+  TRUE
+}
+
+setClass(
+  "waldCI",
+  slots = c(lower = "numeric", upper = "numeric", confidence = "numeric"),
+  validity = validate_ci
+)
+
+#' Construct a Wald interval.
+#' @param level Confidence level in (0, 1).
+#' @param mean,sterr Mean and nonnegative standard error.
+#' @param lb,ub Lower and upper bounds.
+#' @return A validated waldCI object.
+make_ci <- function(level, mean = NULL, sterr = NULL,
+                    lb = NULL, ub = NULL) {
+  moments <- !is.null(mean) || !is.null(sterr)
+  bounds <- !is.null(lb) || !is.null(ub)
+
+  if (moments == bounds) {
+    stop("Supply either mean/sterr or lb/ub.")
+  }
+  if (!scalar(level) || level <= 0 || level >= 1) {
+    stop("Level must be in (0, 1).")
+  }
+  if (moments) {
+    if (!scalar(mean) || !scalar(sterr) || sterr < 0) {
+      stop("Invalid mean or standard error.")
+    }
+    z <- qnorm((1 - level) / 2, lower.tail = FALSE)
+    lb <- mean - z * sterr
+    ub <- mean + z * sterr
+  }
+  if (!scalar(lb) || !scalar(ub)) {
+    stop("Supply two finite numeric bounds.")
+  }
+  new("waldCI", lower = lb, upper = ub, confidence = level)
+}
+
+#' Access interval components.
+#' @param x A waldCI object.
+#' @param ... Unused arguments.
+#' @return A numeric scalar.
+setGeneric("lb", function(x) standardGeneric("lb"))
+setGeneric("ub", function(x) standardGeneric("ub"))
+setGeneric("sterr", function(x) standardGeneric("sterr"))
+setGeneric("level", function(x) standardGeneric("level"))
+setGeneric("mean")
+
+setMethod("lb", "waldCI", function(x) x@lower)
+setMethod("ub", "waldCI", function(x) x@upper)
+setMethod("level", "waldCI", function(x) x@confidence)
+setMethod("mean", "waldCI", function(x, ...) lb(x) / 2 + ub(x) / 2)
+setMethod("sterr", "waldCI", function(x) {
+  (ub(x) / 2 - lb(x) / 2) /
+    qnorm((1 - level(x)) / 2, lower.tail = FALSE)
+})
+
+#' Display a confidence interval.
+#' @param object A waldCI object.
+#' @return NULL invisibly.
+setMethod("show", "waldCI", function(object) {
+  cat(sprintf(
+    "%.1f%% CI: [%.4f, %.4f]; mean = %.4f; SE = %.4f\n",
+    100 * level(object), lb(object), ub(object),
+    mean(object), sterr(object)
+  ))
+})
+
+#' Replace an interval component and validate the result.
+#' @param x A waldCI object.
+#' @param value Replacement value.
+#' @return A validated waldCI object.
+setGeneric("lb<-", function(x, value) standardGeneric("lb<-"))
+setGeneric("ub<-", function(x, value) standardGeneric("ub<-"))
+setGeneric("mean<-", function(x, value) standardGeneric("mean<-"))
+setGeneric("sterr<-", function(x, value) standardGeneric("sterr<-"))
+setGeneric("level<-", function(x, value) standardGeneric("level<-"))
+
+# Bound setters preserve the other bound and level.
+setReplaceMethod("lb", "waldCI", function(x, value) {
+  make_ci(level(x), lb = value, ub = ub(x))
+})
+setReplaceMethod("ub", "waldCI", function(x, value) {
+  make_ci(level(x), lb = lb(x), ub = value)
+})
+
+# Other setters preserve the two unchanged mean/SE/level quantities.
+setReplaceMethod("mean", "waldCI", function(x, value) {
+  make_ci(level(x), mean = value, sterr = sterr(x))
+})
+setReplaceMethod("sterr", "waldCI", function(x, value) {
+  make_ci(level(x), mean = mean(x), sterr = value)
+})
+setReplaceMethod("level", "waldCI", function(x, value) {
+  make_ci(value, mean = mean(x), sterr = sterr(x))
+})
+
+#' Check membership in a closed interval.
+#' @param x A waldCI object.
+#' @param value Numeric value to check.
+#' @return Logical membership indicator.
+setGeneric("contains", function(x, value) standardGeneric("contains"))
+setMethod("contains", "waldCI", function(x, value) {
+  value >= lb(x) & value <= ub(x)
+})
+
+#' Check whether two closed intervals overlap.
+#' @param x,y Two waldCI objects.
+#' @return A logical value.
+setGeneric("overlap", function(x, y) standardGeneric("overlap"))
+setMethod("overlap", c("waldCI", "waldCI"), function(x, y) {
+  lb(x) <= ub(y) && lb(y) <= ub(x)
+})
+
+#' Return the interval endpoints.
+#' @param x A waldCI object.
+#' @param ... Unused arguments.
+#' @return Numeric vector c(lb, ub).
+setGeneric("as.numeric")
+setMethod("as.numeric", "waldCI", function(x, ...) c(lb(x), ub(x)))
+
+#' Transform an interval using a monotonic function.
+#' @param x A waldCI object.
+#' @param fun A function returning a finite numeric scalar.
+#' @return An interval with ordered transformed endpoints.
+#' @details The grid check cannot prove monotonicity between sampled points.
+#' The returned mean is the transformed endpoints' midpoint.
+setGeneric("transformCI", function(x, fun) standardGeneric("transformCI"))
+setMethod("transformCI", c("waldCI", "function"), function(x, fun) {
+  warning("Only monotonic functions make sense; the grid check is not a proof.")
+  values <- vapply(seq(lb(x), ub(x), length.out = 1001), fun, numeric(1))
+
+  if (any(!is.finite(values))) {
+    stop("Transformed values must be finite.")
+  }
+  if (!all(diff(values) >= 0) && !all(diff(values) <= 0)) {
+    stop("The function is not monotonic on the sampled interval.")
+  }
+
+  ends <- values[c(1, length(values))]
+  make_ci(level(x), lb = min(ends), ub = max(ends))
+})
+```
+
+```{r}
+ci1 <- make_ci(.95, lb = 17.2, ub = 24.7)
+ci2 <- make_ci(.99, mean = 13, sterr = 2.5)
+ci3 <- make_ci(.75, lb = 27.43, ub = 39.22)
+
+ci1
+ci2
+ci3
+as.numeric(ci1)
+as.numeric(ci2)
+as.numeric(ci3)
+lb(ci2)
+ub(ci2)
+mean(ci1)
+sterr(ci3)
+level(ci2)
+lb(ci2) <- 10.5
+mean(ci3) <- 34
+level(ci3) <- .8
+contains(ci1, 17)
+contains(ci3, 44)
+overlap(ci1, ci2)
+eci1 <- transformCI(ci1, sqrt)
+eci1
+mean(transformCI(ci2, log))
+```
+
+```{r}
+#| error: true
+# These errors are intentional.
+make_ci(.95, mean = 0, sterr = -1)
+make_ci(.95, lb = 5, ub = 2)
+make_ci(.95, lb = 0, ub = Inf)
+new("waldCI", lower = 5, upper = 2, confidence = .95)
+lb(ci1) <- 100
+ub(ci1) <- -100
+mean(ci1) <- Inf
+sterr(ci1) <- -1
+level(ci1) <- 1.2
+```
+
+## Problem 2
+
+```{r}
+library(data.table)
+library(knitr)
+
+tennis <- fread(paste0(
+  "https://raw.githubusercontent.com/azhou5849/",
+  "tennis-atp-sackmann-data/master/atp_matches_2019.csv"
+))
+```
+
+### (a)
+
+```{r}
+# Count distinct tournament IDs, including Davis Cup ties.
+n_tournaments <- tennis[, uniqueN(tourney_id)]
+cat("The dataset contains", n_tournaments, "distinct tournaments.")
+```
+
+### (b)
+
+```{r}
+# Individual titles are final-round wins outside Davis Cup.
+finals <- unique(
+  tennis[round == "F" & tourney_level != "D",
+         .(tourney_id, winner_id, winner_name)]
+)
+titles <- finals[, .(titles = .N), by = .(winner_id, winner_name)]
+setorder(titles, -titles, winner_name)
+
+multiple <- titles[titles > 1]
+top <- titles[titles == max(titles)]
+kable(multiple)
+
+cat(
+  nrow(multiple), "players won multiple titles.",
+  paste(top$winner_name, collapse = " and "),
+  "won the most, with", max(titles$titles), "titles each."
+)
+```
+
+### (c)
+
+```{r}
+aces <- tennis[!is.na(w_ace) & !is.na(l_ace)]
+aces[, difference := w_ace - l_ace]
+
+ace_summary <- aces[, .(
+  matches = .N,
+  winner_mean = mean(w_ace),
+  loser_mean = mean(l_ace),
+  mean_difference = mean(difference),
+  winner_more_percent = 100 * mean(difference > 0)
+)]
+kable(ace_summary, digits = 2)
+
+cat(sprintf(
+  paste0(
+    "Winners averaged %.2f aces versus %.2f for losers, ",
+    "and had more aces in %.1f%% of complete matches. ",
+    "This is descriptive evidence of association, not causation. ",
+    "%d matches with missing ace counts were excluded."
+  ),
+  ace_summary$winner_mean, ace_summary$loser_mean,
+  ace_summary$winner_more_percent, nrow(tennis) - nrow(aces)
+))
+```
+
+### (d)
+
+```{r}
+players <- rbindlist(list(
+  tennis[, .(id = winner_id, player = winner_name, win = 1L)],
+  tennis[, .(id = loser_id, player = loser_name, win = 0L)]
+))
+records <- players[, .(
+  player = first(player), matches = .N, wins = sum(win)
+), by = id]
+
+records <- records[matches >= 5]
+records[, win_rate := wins / matches]
+best <- records[win_rate == max(win_rate)]
+kable(best, digits = 3)
+
+cat(
+  "Among players with at least five matches,",
+  paste(best$player, collapse = ", "),
+  "had the highest win rate:",
+  sprintf("%.2f%%.", 100 * max(best$win_rate))
+)
+```
+
+## Problem 3
+
+```{r}
+library(plotly)
+
+covid <- fread(paste0(
+  "https://raw.githubusercontent.com/nytimes/covid-19-data/",
+  "refs/heads/master/rolling-averages/us-states.csv"
+))
+covid[, date := as.Date(date)]
+covid <- covid[state %in% state.name]
+setorder(covid, state, date)
+
+#' Apply consistent labels and formatting to a Plotly chart.
+#' @param p A Plotly chart.
+#' @param title,y Title and y-axis label.
+#' @return A formatted Plotly chart.
+format_plot <- function(p, title, y) {
+  p <- layout(
+    p,
+    title = list(text = title, x = 0),
+    xaxis = list(title = "Date"),
+    yaxis = list(title = y, rangemode = "tozero"),
+    legend = list(orientation = "h", y = -0.25),
+    margin = list(t = 70, b = 110, l = 85),
+    font = list(family = "Arial", size = 12)
+  )
+  config(p, displaylogo = FALSE)
+}
+```
+
+### (a)
+
+```{r}
+#' Find local peaks separated by at least 60 days.
+#' @param y Daily series, possibly with missing edge values.
+#' @return Integer indices of accepted peaks.
+find_peaks <- function(y) {
+  candidates <- integer()
+  for (i in 31:(length(y) - 30)) {
+    nearby <- y[(i - 30):(i + 30)]
+    if (!anyNA(nearby) && y[i] >= 20000 && y[i] == max(nearby)) {
+      candidates <- c(candidates, i)
+    }
+  }
+  accepted <- integer()
+  for (i in candidates[order(y[candidates], decreasing = TRUE)]) {
+    if (all(abs(i - accepted) >= 60)) {
+      accepted <- c(accepted, i)
+    }
+  }
+  sort(accepted)
+}
+
+national <- covid[, .(cases = sum(cases_avg)), by = date]
+setorder(national, date)
+national[, smooth := as.numeric(stats::filter(
+  cases, rep(1 / 21, 21), sides = 2
+))]
+
+peaks <- national[find_peaks(smooth)]
+peaks[, type := fifelse(smooth >= 100000, "Major", "Minor")]
+kable(peaks[, .(date, smooth, type)], digits = 0)
+
+p1 <- plot_ly(
+  national, x = ~date, y = ~smooth,
+  type = "scatter", mode = "lines",
+  name = "Smoothed cases", line = list(color = "#555555")
+)
+p1 <- add_markers(
+  p1, data = peaks, x = ~date, y = ~smooth,
+  color = ~type, colors = c("#D55E00", "#0072B2"),
+  inherit = FALSE
+)
+format_plot(p1, "Reported COVID-19 waves in the 50 states",
+            "Smoothed cases per day")
+
+cat(
+  "There are", sum(peaks$type == "Major"), "major and",
+  sum(peaks$type == "Minor"), "minor peaks.",
+  "Major peaks reach 100,000 cases/day; minor peaks reach 20,000.",
+  "Peaks are local maxima within ±30 days and separated by ≥60 days.",
+  "A centered 21-day mean smooths the reported seven-day averages.",
+  "Counts depend on these definitions; incomplete edge windows are excluded."
+)
+```
+
+### (b)
+
+```{r}
+coverage <- covid[, .(start = min(date), end = max(date)), by = state]
+start_date <- max(coverage$start)
+end_date <- min(coverage$end)
+common <- covid[date >= start_date & date <= end_date]
+
+rates <- common[, .(rate = mean(cases_avg_per_100k)), by = state]
+extremes <- rates[rate == max(rate) | rate == min(rate)]
+setorder(extremes, -rate)
+kable(extremes, digits = 2)
+
+comparison <- common[state %in% extremes$state]
+summary_rates <- comparison[, .(
+  peak = max(cases_avg_per_100k),
+  peak_date = date[which.max(cases_avg_per_100k)],
+  days_above_50 = sum(cases_avg_per_100k >= 50)
+), by = state]
+kable(summary_rates, digits = 2)
+
+p2 <- plot_ly(
+  comparison, x = ~date, y = ~cases_avg_per_100k,
+  color = ~state, colors = c("#0072B2", "#D55E00"),
+  type = "scatter", mode = "lines"
+)
+format_plot(p2, "Highest and lowest overall reported incidence",
+            "Daily cases per 100,000 (7-day average)")
+
+cat(
+  "Overall rate is mean daily incidence over", format(start_date),
+  "to", format(end_date), ".",
+  extremes$state[1], "has the highest rate and",
+  extremes$state[nrow(extremes)], "the lowest.",
+  "Their trajectories differ in peak height, timing, and duration of high incidence.",
+  paste(sprintf(
+    "%s peaked at %.2f on %s and had %d days at or above 50.",
+    summary_rates$state, summary_rates$peak,
+    summary_rates$peak_date, summary_rates$days_above_50
+  ), collapse = " ")
+)
+```
+
+### (c)
+
+```{r}
+early <- copy(covid[date <= as.Date("2020-05-31")])
+
+# Seven consecutive observations must represent seven consecutive days.
+stopifnot(all(early[, all(diff(date) == 1), by = state]$V1))
+
+early[, sustained := frollsum(
+  as.integer(cases_avg_per_100k >= 1), 7, align = "right"
+) == 7, by = state]
+
+onsets <- early[sustained == TRUE, .(onset = min(date) - 6), by = state]
+setorder(onsets, onset, state)
+first_states <- onsets[onset <= onsets$onset[5]]
+kable(first_states)
+
+selected <- early[
+  state %in% first_states$state &
+    date >= as.Date("2020-02-15") &
+    date <= as.Date("2020-04-01")
+]
+p3 <- plot_ly(
+  selected, x = ~date, y = ~cases_avg_per_100k,
+  color = ~state, type = "scatter", mode = "lines",
+  colors = c("#0072B2", "#D55E00", "#009E73",
+             "#CC79A7", "#E69F00", "#333333")
+)
+p3 <- layout(p3, shapes = list(list(
+  type = "line", xref = "paper", x0 = 0, x1 = 1,
+  y0 = 1, y1 = 1, line = list(dash = "dash", color = "gray")
+)))
+format_plot(p3, "Early sustained COVID-19 outbreaks",
+            "Daily cases per 100,000 (7-day average)")
+
+cat(
+  "Substantial incidence means at least one daily case per 100,000",
+  "for seven consecutive days, using seven-day averages.",
+  "The earliest states were", paste(first_states$state, collapse = ", "), ".",
+  "Ties at fifth place are retained.",
+  "The table ranks onset dates; the plot shows early growth relative to the threshold.",
+  "These are dates of sustained reported incidence, not first infection.",
+  "Different thresholds may change the ranking."
+)
+```
