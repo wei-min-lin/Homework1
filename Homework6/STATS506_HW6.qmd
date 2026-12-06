@@ -1,0 +1,368 @@
+---
+title: "STATS 506 Homework 6"
+author: "Wei Min Lin"
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+    toc: true
+execute:
+  echo: true
+  message: false
+---
+
+GitHub: https://github.com/wei-min-lin/Homework1
+
+## Problem 1
+
+### (a)
+
+```{r}
+#' Calculate sample skewness from a finite numeric vector.
+#' @param x At least two finite observations with positive variance.
+#' @return Sample skewness using moments with divisor n.
+Rcpp::cppFunction('
+  double C_skewness(Rcpp::NumericVector x) {
+    const R_xlen_t n = x.size();
+    double total = 0.0;
+    for (R_xlen_t i = 0; i < n; ++i) {
+      total += x[i];
+    }
+    const double center = total / n;
+
+    double sum2 = 0.0;
+    double sum3 = 0.0;
+    for (R_xlen_t i = 0; i < n; ++i) {
+      const double d = x[i] - center;
+      const double d2 = d * d;
+      sum2 += d2;
+      sum3 += d2 * d;
+    }
+    const double m2 = sum2 / n;
+    return (sum3 / n) / (m2 * std::sqrt(m2));
+  }
+')
+```
+
+### (b)
+
+```{r}
+#' Calculate sample skewness in base R.
+#' @param x At least two finite observations with positive variance.
+#' @return Sample skewness using moments with divisor n.
+R_skewness <- function(x) {
+  centered <- x - mean(x)
+  m2 <- mean(centered^2)
+  mean(centered^3) / (m2 * sqrt(m2))
+}
+```
+
+### (c)
+
+```{r}
+set.seed(506)
+x <- rnorm(1000)
+c(Rcpp = C_skewness(x), R = R_skewness(x))
+all.equal(C_skewness(x), R_skewness(x))
+```
+
+### (d)
+
+```{r}
+#| warning: false
+#' Time the two functions using the same vector.
+#' @param n Number of observations to generate.
+#' @return One row of median timings in microseconds.
+time_skewness <- function(n) {
+  x <- rnorm(n)
+  times <- microbenchmark::microbenchmark(
+    Rcpp = C_skewness(x),
+    R = R_skewness(x),
+    times = 50L
+  )
+  medians <- tapply(times$time, times$expr, median) / 1000
+  data.frame(
+    N = n,
+    Rcpp_us = unname(medians["Rcpp"]),
+    R_us = unname(medians["R"])
+  )
+}
+
+skew_times <- do.call(rbind, lapply(c(1e3, 1e5, 1e6), time_skewness))
+skew_times$Speedup <- skew_times$R_us / skew_times$Rcpp_us
+skew_times$N <- format(skew_times$N, big.mark = ",", scientific = FALSE)
+knitr::kable(
+  skew_times, digits = 2,
+  col.names = c("Vector length", "Rcpp (us)", "R (us)", "R / Rcpp")
+)
+```
+
+### (e)
+
+```{r}
+cat(sprintf(
+  paste0(
+    "R was %.2f, %.2f, and %.2f times as slow as Rcpp at the three sizes. ",
+    "The C++ loop calculates both moments without creating temporary vectors."
+  ),
+  skew_times$Speedup[1], skew_times$Speedup[2], skew_times$Speedup[3]
+))
+```
+
+## Problem 2
+
+### (a)
+
+```{r}
+source("waldCI.R")
+
+setClass(
+  "bootstrapWaldCI",
+  contains = "waldCI",
+  slots = c(data = "data.frame", statistic = "function",
+            reps = "integer", compute = "character")
+)
+
+#' Apply a function using multiple processes.
+#' @param x Values to process independently.
+#' @param fun Function applied to each value.
+#' @param workers Maximum number of worker processes.
+#' @param preschedule Whether to group tasks in advance when forking.
+#' @return A list in the same order as x.
+parallel_map <- function(x, fun, workers, preschedule = TRUE) {
+  if (.Platform$OS.type == "windows") {
+    cluster <- parallel::makeCluster(workers)
+    on.exit(parallel::stopCluster(cluster))
+    return(parallel::parLapplyLB(cluster, x, fun))
+  }
+  parallel::mclapply(
+    x, fun, mc.cores = workers, mc.preschedule = preschedule,
+    mc.set.seed = FALSE
+  )
+}
+
+#' Construct a bootstrap Wald confidence interval.
+#' @param statistic Function returning one finite number from a data frame.
+#' @param data Data frame whose rows are sampled with replacement.
+#' @param reps Number of bootstrap samples, at least two.
+#' @param level Confidence level between zero and one.
+#' @param compute Either "serial" or "parallel".
+#' @return A bootstrapWaldCI object.
+makeBootstrapCI <- function(statistic, data, reps = 1000L,
+                            level = 0.95,
+                            compute = c("serial", "parallel")) {
+  compute <- match.arg(compute)
+  stopifnot(is.function(statistic), is.data.frame(data), nrow(data) > 0L)
+  stopifnot(scalar(reps), reps >= 2, reps <= .Machine$integer.max,
+            reps == floor(reps), scalar(level), level > 0, level < 1)
+  reps <- as.integer(reps)
+  estimate <- statistic(data)
+  stopifnot(scalar(estimate))
+
+  # Fix the seed for each replicate so both modes use the same samples.
+  seeds <- sample.int(.Machine$integer.max, reps)
+  next_rng <- .Random.seed
+  on.exit(assign(".Random.seed", next_rng, envir = .GlobalEnv), add = TRUE)
+
+  one_bootstrap <- function(seed) {
+    set.seed(seed)
+    rows <- sample.int(nrow(data), replace = TRUE)
+    value <- statistic(data[rows, , drop = FALSE])
+    if (!is.numeric(value) || length(value) != 1L || !is.finite(value)) {
+      stop("The bootstrap statistic must be finite and scalar.")
+    }
+    value
+  }
+  draws <- if (compute == "parallel") {
+    unlist(parallel_map(seeds, one_bootstrap, workers = 2L))
+  } else {
+    vapply(seeds, one_bootstrap, numeric(1))
+  }
+  stopifnot(is.numeric(draws), length(draws) == reps)
+
+  # Center at the observed statistic and use the bootstrap SD as the SE.
+  interval <- make_ci(level, mean = estimate, sterr = sd(draws))
+  new("bootstrapWaldCI", interval, data = data, statistic = statistic,
+      reps = reps, compute = compute)
+}
+
+#' Recompute a bootstrap interval with fresh resamples.
+#' @param x A bootstrapWaldCI object.
+#' @return A new bootstrapWaldCI object.
+setGeneric("rebootstrap", function(x) standardGeneric("rebootstrap"))
+
+setMethod("rebootstrap", "bootstrapWaldCI", function(x) {
+  makeBootstrapCI(x@statistic, x@data, x@reps, level(x), x@compute)
+})
+
+#' Compare elapsed times using the same bootstrap draws.
+#' @param x A bootstrapWaldCI object defining the statistic and data.
+#' @return Elapsed seconds for the serial and parallel modes.
+time_bootstrap <- function(x) {
+  set.seed(508)
+  serial <- system.time(
+    a <- makeBootstrapCI(x@statistic, x@data, x@reps,
+                         level(x), compute = "serial")
+  )[["elapsed"]]
+
+  set.seed(508)
+  parallel <- system.time(
+    b <- makeBootstrapCI(x@statistic, x@data, x@reps,
+                         level(x), compute = "parallel")
+  )[["elapsed"]]
+
+  stopifnot(isTRUE(all.equal(as.numeric(a), as.numeric(b))))
+  data.frame(Serial = serial, Parallel = parallel)
+}
+```
+
+### (b)
+
+```{r}
+#' Return the average diamond width.
+#' @param x Data frame with a y column.
+#' @return Mean width.
+mean_width <- function(x) mean(x$y)
+
+set.seed(506)
+ci1 <- makeBootstrapCI(mean_width, ggplot2::diamonds, reps = 1000L)
+ci1
+rebootstrap(ci1)
+
+diamond_times <- time_bootstrap(ci1)
+knitr::kable(diamond_times, digits = 3,
+             col.names = c("Serial (s)", "Parallel (s)"))
+cat(
+  names(diamond_times)[which.min(unlist(diamond_times))],
+  "finished first. Each replicate resamples 53,940 rows."
+)
+```
+
+### (c)
+
+```{r}
+#' Estimate the coefficient of displacement in a linear model.
+#' @param data Data frame with mpg, cyl, disp, and wt columns.
+#' @return The fitted coefficient of disp.
+dispCoef <- function(data) {
+  coef(lm(mpg ~ cyl + disp + wt, data = data))[["disp"]]
+}
+
+set.seed(507)
+ci2 <- makeBootstrapCI(dispCoef, mtcars, reps = 1000L)
+ci2
+rebootstrap(ci2)
+
+car_times <- time_bootstrap(ci2)
+knitr::kable(car_times, digits = 3,
+             col.names = c("Serial (s)", "Parallel (s)"))
+cat(
+  names(car_times)[which.min(unlist(car_times))],
+  "finished first. Each regression uses 32 rows. Times include worker startup."
+)
+```
+
+## Problem 3
+
+```{r}
+#| results: hide
+script_url <- paste0(
+  "https://phuongov.github.io/stats506-f26/",
+  "Homework%206/ps06q3.R"
+)
+script <- Sys.getenv("HW6_DATA_SCRIPT", unset = "ps06q3.R")
+if (!file.exists(script)) script <- script_url
+
+course_data <- new.env()
+source(script, local = course_data)
+df <- course_data$df
+```
+
+### (a)
+
+```{r}
+#' Split the model columns into six country data frames.
+#' @param data Student-level data including country and model columns.
+#' @return A named list of data frames.
+split_countries <- function(data) {
+  columns <- c("completed_course", "prior_gpa", "forum_posts",
+               "quiz_attempts", "device_type")
+  split(data[columns], data$country, drop = TRUE)
+}
+
+#' Fit a mixed-effects logistic model and record elapsed time.
+#' @param data Observations from one country.
+#' @return A named vector with the fixed effects and model elapsed seconds.
+fit_country <- function(data) {
+  s <- mgcv::s
+  elapsed <- system.time({
+    predictors <- c("prior_gpa", "forum_posts", "quiz_attempts")
+    data[predictors] <- lapply(data[predictors], function(x) {
+      as.numeric(scale(x))
+    })
+    model <- mgcv::bam(
+      completed_course ~ prior_gpa + forum_posts + quiz_attempts +
+        s(device_type, bs = "re"),
+      data = data, family = binomial(), method = "fREML", nthreads = 1L
+    )
+    estimates <- coef(model)[c("(Intercept)", predictors)]
+  })[["elapsed"]]
+  c(estimates, Seconds = elapsed)
+}
+
+serial_total <- system.time({
+  countries <- split_countries(df)
+  serial_results <- do.call(rbind, lapply(countries, fit_country))
+})[["elapsed"]]
+
+knitr::kable(
+  serial_results[, c("forum_posts", "Seconds")], digits = 3,
+  col.names = c("Forum coefficient", "Elapsed (s)")
+)
+```
+
+```{r}
+#| fig-width: 6
+#| fig-height: 2.6
+forum <- data.frame(
+  Country = rownames(serial_results),
+  Estimate = serial_results[, "forum_posts"]
+)
+
+ggplot2::ggplot(forum, ggplot2::aes(Estimate, reorder(Country, Estimate))) +
+  ggplot2::geom_point(size = 2.6, color = "#204D68") +
+  ggplot2::labs(x = "Forum posts coefficient (log odds per SD)", y = NULL) +
+  ggplot2::theme_minimal(base_size = 11) +
+  ggplot2::theme(panel.grid.minor = ggplot2::element_blank())
+```
+
+### (b)
+
+```{r}
+# Start the largest country fits first and run up to three at once.
+parallel_total <- system.time({
+  countries <- split_countries(df)
+  sizes <- vapply(countries, nrow, integer(1))
+  jobs <- countries[order(sizes, decreasing = TRUE)]
+
+  parallel_results <- do.call(
+    rbind, parallel_map(jobs, fit_country, workers = 3L, preschedule = FALSE)
+  )
+  parallel_results <- parallel_results[rownames(serial_results), ]
+})[["elapsed"]]
+
+fixed <- c("(Intercept)", "prior_gpa", "forum_posts", "quiz_attempts")
+all.equal(serial_results[, fixed], parallel_results[, fixed],
+          tolerance = 1e-8)
+
+knitr::kable(
+  data.frame(Mode = c("Serial", "Parallel"),
+             Seconds = c(serial_total, parallel_total)),
+  digits = 3
+)
+
+cat(sprintf(
+  "Serial took %.2f seconds and parallel took %.2f seconds.",
+  serial_total, parallel_total
+))
+```
